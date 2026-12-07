@@ -34,6 +34,11 @@ class JsonFormatter(logging.Formatter):
             "redelivered",
             "recovering",
             "error_type",
+            "error_code",
+            "schema_name",
+            "transport",
+            "http_status",
+            "upstream_status",
         ):
             if hasattr(record, name):
                 data[name] = getattr(record, name)

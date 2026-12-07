@@ -39,7 +39,7 @@ class ExtractionProcessor:
         self.repository, self.storage, self.pdf, self.model = repository, storage, pdf, model
         self.settings = settings
 
-    @timed("process_extraction")
+    @timed("handle_extraction_delivery")
     async def execute(self, job_id: str, delivery_revision: int | None = None) -> bool:
         """Захватывает lease и возобновляет работу с последнего committed листа."""
         lease = str(uuid4())
@@ -379,7 +379,7 @@ class ExtractionProcessor:
         code: str | None = None,
         message: str | None = None,
     ) -> None:
-        """Сохраняет terminal state; отмена имеет приоритет перед завершением/ошибкой."""
+        """Пишет фактический исход после commit; отмена имеет приоритет перед ошибкой."""
 
         def finish(job: Job) -> None:
             """Не выдаёт cancellation за успешный экспорт и не перезаписывает чужой lease."""
@@ -421,5 +421,17 @@ class ExtractionProcessor:
             )
             job.emit(event, status=target.value, error_code=job.error_code)
 
-        with contextlib.suppress(LeaseLost):
-            await self.repository.edit(job_id, finish)
+        try:
+            job = await self.repository.edit(job_id, finish)
+        except LeaseLost:
+            return
+        logging.getLogger(__name__).log(
+            logging.WARNING if job.state == JobState.FAILED else logging.INFO,
+            "job_finished",
+            extra={
+                "job_id": job.id,
+                "revision": job.revision,
+                "status": job.state.value,
+                "error_code": job.error_code,
+            },
+        )

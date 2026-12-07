@@ -34,6 +34,8 @@ FIELDS = (
     "row_kind",
     "source_pages",
 )
+PARTY_NAME_FIELDS = {"supplier.name", "buyer.name"}
+DOUBLE_QUOTES = str.maketrans("", "", '"«»“”„')
 
 
 def caption_key(value: str) -> str:
@@ -42,6 +44,19 @@ def caption_key(value: str) -> str:
     value = re.sub(r"(\d{4})г\.", r"\1г", value)
     value = value.replace(",согласно", "согласно")
     return value.rstrip(".")
+
+
+def compact_text(value: str) -> str:
+    """Сопоставляет текст PDF независимо от пробелов, регистра и ё/е."""
+    return re.sub(r"\s", "", value).casefold().replace("ё", "е")
+
+
+def party_name_quote_variant(expected: object, actual: object) -> bool:
+    """Распознаёт вариант кавычек в полном имени, сохраняя остальные символы и организационную форму."""
+    if not isinstance(expected, str) or not isinstance(actual, str):
+        return False
+    key = expected.translate(DOUBLE_QUOTES)
+    return bool(key.strip() and expected != actual and key == actual.translate(DOUBLE_QUOTES))
 
 
 def verify_enrichments(path: Path, values: list[dict]) -> list[dict]:
@@ -59,12 +74,21 @@ def verify_enrichments(path: Path, values: list[dict]) -> list[dict]:
                 for cell in row
             ]
         text += "\n" + "\n".join(cells)
-    compact = re.sub(r"\s", "", text).casefold().replace("ё", "е")
-    return [
-        value
-        for value in values
-        if re.sub(r"\s", "", str(value["actual"])).casefold().replace("ё", "е") not in compact
-    ]
+    compact = compact_text(text)
+    missing = []
+    for value in values:
+        actual, expected = value["actual"], value.get("expected")
+        if compact_text(str(actual)) in compact:
+            continue
+        if (
+            value.get("field") in PARTY_NAME_FIELDS
+            and isinstance(expected, str)
+            and party_name_quote_variant(expected, actual)
+            and compact_text(expected) in compact
+        ):
+            continue
+        missing.append(value)
+    return missing
 
 
 def compare_files(expected, actual, formatting=None, enrichments=None):
@@ -181,15 +205,18 @@ def compare_files(expected, actual, formatting=None, enrichments=None):
                             actual=bv,
                         )
                     )
-            if enrichments is not None and left[party].get("name") != right[party].get("name"):
-                enrichments.append(
-                    dict(
-                        document_index=index,
-                        field=party + ".name",
-                        expected=left[party].get("name"),
-                        actual=right[party].get("name"),
-                    )
+            expected_name, actual_name = left[party].get("name"), right[party].get("name")
+            if expected_name != actual_name:
+                difference = dict(
+                    document_index=index,
+                    field=party + ".name",
+                    expected=expected_name,
+                    actual=actual_name,
                 )
+                if formatting is not None and party_name_quote_variant(expected_name, actual_name):
+                    formatting.append(difference)
+                if enrichments is not None:
+                    enrichments.append(difference)
         for field in ("without_vat", "vat", "with_vat"):
             if left["totals"][field] != right["totals"][field]:
                 differences.append(

@@ -91,6 +91,10 @@ docker compose --env-file .env.example --env-file .env logs -f --tail=100 api wo
 
 Если репозиторий расположен иначе, используйте его фактический путь. `up.sh` включает пересборку, миграции и реальные проверки зависимостей/vision. Нет необходимости в down или удалении volumes.
 
+`python -m app.operations vision` проверяет синтетическую страницу с изображением для `PageExtraction`, `InvoicePage` и `FinancialReview`. В журнале каждой схемы ожидается `Vision/schema …: OK`. HTTP-заголовок `200` сам по себе не подтверждает запуск распознавания. `BadRequestError` в SSE даёт `vlm_contract_unsupported` и завершает задание без автоматического повтора этой попытки.
+
+При `vlm_request_failed` смотрите на `schema_name`, `transport`, `http_status`, `upstream_status` и `error_code`. Итог задания показывает `job_finished` после записи статуса в БД. Операция `handle_extraction_delivery` измеряет обработку доставки. Текст upstream-ошибки, запрос и содержимое документа в эти логи не включаются.
+
 Проверка действующего соединения и повторного bootstrap без ручного ввода паролей:
 
 ```bash

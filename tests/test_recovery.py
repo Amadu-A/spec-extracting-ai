@@ -2,13 +2,23 @@
 """Сбои, повторная доставка, checkpoint, fencing и TTL проверяются на реальном репозитории."""
 
 import asyncio
+import json
+import logging
 from datetime import timedelta
 
+import httpx
 import pytest
+from pydantic import ValidationError
 
+from app.core.observability import JsonFormatter
 from app.domain.errors import LeaseLost, ServiceError
+from app.domain.invoices.models import FinancialReview, InvoicePage
 from app.domain.models import JobState, utcnow
+from app.infrastructure.invoices.vlm import InvoiceVlmClient
+from app.infrastructure.vlm import SharedVlmClient
 from tests.conftest import uploaded
+from tests.invoice_helpers import synthetic_page
+from tests.test_invoices import BASE, HEADERS
 
 
 async def test_concurrent_delivery_processes_once(root, pdf_bytes):
@@ -77,6 +87,92 @@ async def test_retry_invalid_json_recovers_without_items_from_bad_attempt(root, 
     events = await root.repository.events(job.id, 0, 100)
     assert sum(event.type == "item_validated" for event in events) == 1
     assert any(event.type == "retry_scheduled" for event in events)
+
+
+@pytest.mark.parametrize("rejected_schema", ["PageExtraction", "InvoicePage", "FinancialReview"])
+async def test_sse_incompatible_schema_fails_job_without_retry(
+    rejected_schema, invoice_root, invoice_client, pdf_bytes, caplog
+):
+    """Отказ XGrammar обрывает ровно ту попытку, которую отвергло ядро модели."""
+    root = invoice_root
+    root.settings.vlm_attempts = 3
+    requests = []
+    page = synthetic_page()
+    item = page.documents[0].rows[0].item
+    item.row_kind = "final_payment"
+    item.quantity = item.units = None
+
+    def handle(request):
+        """Оставляет HTTP 200 и вкладывает постоянный отказ в SSE, как shared-vlm."""
+        schema = json.loads(request.content)["response_format"]["json_schema"]["schema"]["title"]
+        requests.append(schema)
+        if schema == rejected_schema:
+            data = {
+                "error": {"type": "BadRequestError", "code": 400, "message": "raw-private-marker"}
+            }
+        else:
+            data = {
+                "choices": [{"delta": {"content": page.model_dump_json()}, "finish_reason": "stop"}]
+            }
+        return httpx.Response(200, text=f"data: {json.dumps(data)}\n\ndata: [DONE]\n\n")
+
+    if rejected_schema == "PageExtraction":
+        doc = await uploaded(root, pdf_bytes)
+        identifier = (await root.extractions.start("api:alpha", doc.id, "1", "P")).id
+        job_url = f"/api/v1/extractions/{identifier}"
+    else:
+        response = await invoice_client.post(
+            BASE, headers=HEADERS, files={"files": ("qa.pdf", pdf_bytes, "application/pdf")}
+        )
+        identifier = response.json()["job_id"]
+        job_url = f"{BASE}/{identifier}"
+
+    transport = httpx.MockTransport(handle)
+    async with httpx.AsyncClient(transport=transport) as http:
+        root.processor.model = SharedVlmClient(root.settings, http)
+        root.invoice_processor.model = InvoiceVlmClient(root.settings, http)
+        with caplog.at_level(logging.INFO):
+            assert await root.jobs.execute(identifier, 0)
+
+    expected = (
+        ["InvoicePage", "FinancialReview"]
+        if rejected_schema == "FinancialReview"
+        else [rejected_schema]
+    )
+    assert requests == expected
+    job = await root.repository.get(identifier)
+    assert job.pages[0].attempts == 1 and job.pages[0].state == "failed"
+    events = await root.repository.events(identifier, 0, 200)
+    assert events[-1].type == "job_failed" and not any(e.type == "retry_scheduled" for e in events)
+    status = (await invoice_client.get(job_url, headers=HEADERS)).json()
+    assert (status["status"], status["error_code"], status["processed_pages"]) == (
+        "failed",
+        "vlm_contract_unsupported",
+        0,
+    )
+    assert (await invoice_client.get(job_url + "/result.json", headers=HEADERS)).status_code == 409
+
+    records = [json.loads(JsonFormatter().format(record)) for record in caplog.records]
+    rejection = next(r for r in records if r["event"] == "vlm_request_failed")
+    assert rejection["schema_name"] == rejected_schema and rejection["upstream_status"] == 400
+    assert rejection["error_type"] == "BadRequestError"
+    finished = [r for r in records if r["event"] == "job_finished"]
+    assert len(finished) == 1 and finished[0]["job_id"] == identifier
+    assert (finished[0]["status"], finished[0]["error_code"]) == ("failed", status["error_code"])
+    assert "raw-private-marker" not in json.dumps(records)
+
+
+@pytest.mark.parametrize("value", [1.1, "9" * 25, "1.1234567890123", "1e3"])
+def test_invoice_model_still_rejects_invalid_money(value):
+    """Проекция wire schema не меняет разбор обоих видов ответа и ограничения Decimal."""
+    page = synthetic_page()
+    payload = page.model_dump(mode="json")
+    payload["documents"][0]["rows"][0]["item"]["vat_amount"] = value
+    with pytest.raises(ValidationError):
+        InvoicePage.model_validate_json(json.dumps(payload))
+    review = {"line_columns": ["vat_amount"], "rows": [{"row_number": 1, "vat_amount": value}]}
+    with pytest.raises(ValidationError):
+        FinancialReview.model_validate_json(json.dumps(review))
 
 
 async def test_capacity_and_expiry_cleanup(root, pdf_bytes):

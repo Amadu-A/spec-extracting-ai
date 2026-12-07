@@ -1,13 +1,17 @@
 # tests/test_operations.py
-"""Проверка безопасной AMQP-диагностики; внешнее соединение здесь явно заменено double."""
+"""Проверки операторских smoke-команд с явно заменённым внешним транспортом."""
 
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from app import operations
 from app.core.settings import Settings
+from app.infrastructure.invoices.vlm import InvoiceVlmClient
+from app.infrastructure.vlm import SharedVlmClient
 
 
 @pytest.fixture
@@ -23,6 +27,60 @@ def broker_root():
         ),
         model=SimpleNamespace(close=AsyncMock()),
     )
+
+
+@pytest.mark.parametrize("bad_review", [False, True])
+async def test_preflight_vision_checks_every_schema(bad_review, monkeypatch, capsys, broker_root):
+    """Развёртывание требует валидных ответов обоих профилей и финансового уточнения."""
+    calls = []
+    outputs = {
+        "PageExtraction": {
+            "rows": [],
+            "group_context": [],
+            "warnings": [],
+            "completeness": "complete",
+        },
+        "InvoicePage": {"role": "irrelevant", "documents": [], "completeness": "complete"},
+        "FinancialReview": {"rows": [], "line_columns": []},
+    }
+    if bad_review:
+        outputs["FinancialReview"]["rows"] = [{"row_number": 1, "quantity": "private-scan-text"}]
+
+    def handle(request):
+        """Подменяет сервер, но проводит smoke через production vision/SSE адаптеры."""
+        if request.method == "GET":
+            return httpx.Response(200, json={"data": [{"id": "shared-vlm"}]})
+        data = json.loads(request.content)
+        title = data["response_format"]["json_schema"]["schema"]["title"]
+        assert data["messages"][1]["content"][1]["image_url"]["url"].startswith(
+            "data:image/png;base64,"
+        )
+        calls.append(title)
+        chunk = {
+            "choices": [{"delta": {"content": json.dumps(outputs[title])}, "finish_reason": "stop"}]
+        }
+        return httpx.Response(200, text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        broker_root.model = SharedVlmClient(broker_root.settings, http)
+        broker_root.invoice_processor = SimpleNamespace(
+            model=InvoiceVlmClient(broker_root.settings, http)
+        )
+        broker_root.repository = SimpleNamespace(ping=AsyncMock(return_value=True))
+        monkeypatch.setattr(operations, "build_container", lambda: broker_root)
+        monkeypatch.setattr(operations, "configure_logging", lambda level: None)
+        assert await operations.preflight(True) == int(bad_review)
+    assert calls == ["PageExtraction", "InvoicePage", "FinancialReview"]
+    output = capsys.readouterr()
+    assert "Vision/schema PageExtraction: OK" in output.out
+    assert "Vision/schema InvoicePage: OK" in output.out
+    if bad_review:
+        assert "Vision/schema FinancialReview: invalid_model_json" in output.err
+        assert "private-scan-text" not in output.err
+        assert "Vision + streaming + JSON schema: OK" not in output.out
+    else:
+        assert "Vision/schema FinancialReview: OK" in output.out
+        assert "Vision + streaming + JSON schema: OK" in output.out
 
 
 async def test_broker_check_requires_actual_consumer(broker_root, capsys):

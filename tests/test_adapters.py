@@ -12,8 +12,10 @@ from openpyxl import load_workbook
 from app.application.ports import PreparedPage
 from app.core.settings import Settings
 from app.domain.errors import ServiceError
+from app.domain.invoices.models import FinancialReview, InvoicePage
 from app.domain.models import Export, SpecificationItem
 from app.infrastructure.excel import build_excel
+from app.infrastructure.invoices.vlm import InvoiceVlmClient
 from app.infrastructure.vlm import SharedVlmClient
 
 
@@ -81,6 +83,7 @@ async def test_vlm_wire_contract(finish, expected):
     ("status", "code"),
     [
         (400, "vlm_contract_unsupported"),
+        (422, "vlm_contract_unsupported"),
         (429, "vlm_unavailable"),
         (503, "vlm_unavailable"),
         (401, "vlm_rejected"),
@@ -95,6 +98,77 @@ async def test_vlm_http_errors(status, code):
             pass
     assert error.value.code == code
     await model.close()
+
+
+@pytest.mark.parametrize(
+    ("schema", "row_name", "context", "answer"),
+    [
+        (InvoicePage, "ExtractedItem", {}, '{"role":"irrelevant","completeness":"complete"}'),
+        (
+            FinancialReview,
+            "FinancialRow",
+            {"operation": "financial_review"},
+            '{"line_columns":[],"rows":[]}',
+        ),
+    ],
+)
+async def test_invoice_wire_schema_preserves_decimal_pattern(schema, row_name, context, answer):
+    """Обе модели отправляют совместимый regex для сумм и сохраняют строгую доменную схему."""
+    requests = []
+
+    def handle(request):
+        """Сохраняет настоящий структурированный запрос для проверки его контракта."""
+        requests.append(json.loads(request.content))
+        data = {"choices": [{"delta": {"content": answer}, "finish_reason": "stop"}]}
+        return httpx.Response(200, text=f"data: {json.dumps(data)}\n\ndata: [DONE]\n\n")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        model = InvoiceVlmClient(Settings(_env_file=None), http)
+        parts = [
+            part async for part in model.stream(PreparedPage("", [], [b"png"], []), "task", context)
+        ]
+    assert isinstance(schema.model_validate_json("".join(parts)), schema)
+    request = requests[0]
+    assert request["response_format"]["type"] == "json_schema"
+    wire = request["response_format"]["json_schema"]["schema"]
+    assert wire["title"] == schema.__name__ and wire["additionalProperties"] is False
+    row = wire["$defs"][row_name]
+    assert row["additionalProperties"] is False
+    assert {"quantity", "vat_amount", "row_number"} <= set(row["required"])
+    assert row["properties"]["row_number"]["minimum"] == 1
+    for field in ("quantity", "unit_price_without_vat", "vat_rate", "vat_amount"):
+        number, nullable = row["properties"][field]["anyOf"]
+        assert number == {"type": "string", "pattern": r"^-?\d{1,24}(?:\.\d{1,12})?$"}
+        assert nullable == {"type": "null"}
+    assert row["properties"]["units"]["anyOf"][0]["maxLength"] == 1000
+    original = schema.model_json_schema(mode="serialization")["$defs"][row_name]
+    assert original["properties"]["quantity"]["anyOf"][0]["maxLength"] == 38
+
+
+@pytest.mark.parametrize(
+    ("upstream", "code"),
+    [
+        ({"type": "BadRequestError", "code": 400}, "vlm_contract_unsupported"),
+        ({"type": "BadRequestError"}, "vlm_contract_unsupported"),
+        ({"code": "422"}, "vlm_contract_unsupported"),
+        ({"type": "RateLimitError"}, "vlm_unavailable"),
+        ({"code": 503}, "vlm_unavailable"),
+        ({"type": "unknown_provider_error"}, "vlm_stream_failed"),
+    ],
+)
+async def test_vlm_errors_inside_http_200_sse(upstream, code, caplog):
+    """Различает постоянные и временные отказы внутри SSE без вывода текста провайдера."""
+    payload = {"error": {**upstream, "message": "redact-this-provider-input"}}
+    sse = f"data: {json.dumps(payload)}\n\ndata: [DONE]\n\n"
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=sse))
+    async with httpx.AsyncClient(transport=transport) as http:
+        model = SharedVlmClient(Settings(_env_file=None), http)
+        with pytest.raises(ServiceError) as error:
+            async for _ in model.stream(PreparedPage("", [], [b"png"], []), "task", {}):
+                pass
+    assert error.value.code == code and "redact-this-provider-input" not in str(error.value)
+    record = next(rec for rec in caplog.records if rec.message == "vlm_request_failed")
+    assert (record.transport, record.http_status, record.error_code) == ("sse", 200, code)
 
 
 async def test_large_page_and_image_only_pdf(root, tmp_path):

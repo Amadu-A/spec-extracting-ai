@@ -267,6 +267,31 @@ def test_source_manufacturer_is_verified_in_physical_cell(tmp_path):
     assert verify_enrichments(path, [{"actual": "InventedMaker"}]) == [{"actual": "InventedMaker"}]
 
 
+def test_source_party_name_quote_variant_requires_exact_printed_reference(tmp_path):
+    """Кавычки не меняют имя фирмы, если полное имя из эталона подтверждено в PDF."""
+    path = tmp_path / "party.pdf"
+    with pymupdf.open() as document:
+        document.new_page().insert_text((40, 50), 'Ltd "ACME Trading"')
+        document.save(path)
+    quoted = {
+        "field": "supplier.name",
+        "expected": 'Ltd "ACME Trading"',
+        "actual": "Ltd ACME Trading",
+    }
+    wrong_form = {**quoted, "actual": "Inc ACME Trading"}
+    unrelated_field = {**quoted, "field": "manufacturer"}
+    unsupported_source = {
+        **quoted,
+        "expected": 'Ltd "Other Company"',
+        "actual": "Ltd Other Company",
+    }
+    assert verify_enrichments(path, [quoted, wrong_form, unrelated_field, unsupported_source]) == [
+        wrong_form,
+        unrelated_field,
+        unsupported_source,
+    ]
+
+
 async def test_invalid_native_decimal_cannot_escape_output_schema(
     invoice_root, invoice_client, caplog
 ):

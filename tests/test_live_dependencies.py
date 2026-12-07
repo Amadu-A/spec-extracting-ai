@@ -3,7 +3,6 @@
 
 import asyncio
 from datetime import timedelta
-from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -11,13 +10,13 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import create_engine, inspect, text
 
-from app.application.ports import PreparedPage
 from app.core.settings import Settings
 from app.domain.models import utcnow
-from app.domain.reconcile import parse_model_response
 from app.infrastructure.broker import RabbitPublisher
 from app.infrastructure.database import SqlRepository
+from app.infrastructure.invoices.vlm import InvoiceVlmClient
 from app.infrastructure.vlm import SharedVlmClient
+from app.operations import vision_schema_smoke
 from tests.conftest import uploaded
 from tests.test_domain import page, row
 
@@ -125,29 +124,14 @@ async def test_existing_shared_broker_confirm_and_delivery(request):
 
 @pytest.mark.live
 async def test_real_shared_vlm_vision_stream_schema(request):
-    """Отправляет реальное изображение страницы, проверяет streaming/schema модели."""
+    """Проверяет реальный vision/SSE для двух профилей и финансового уточнения."""
     if not request.config.getoption("--vlm"):
         pytest.skip("Не указан --vlm")
-    import pymupdf
-
-    model = SharedVlmClient(Settings())
-    pixmap = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 128, 128), False)
-    pixmap.clear_with(255)
+    settings = Settings()
+    model = SharedVlmClient(settings)
+    invoice = InvoiceVlmClient(settings, model.client)
     try:
         assert await model.ping()
-        prompt = await asyncio.to_thread(
-            Path("prompts/extract_specification_v2.txt").read_text, encoding="utf8"
-        )
-        chunks = [
-            part
-            async for part in model.stream(
-                PreparedPage("", [], [pixmap.tobytes("png")], []),
-                prompt,
-                {"pdf_page": 1},
-            )
-        ]
-        assert chunks
-        result = parse_model_response("".join(chunks))
-        assert result.rows == []
+        assert await vision_schema_smoke(model, invoice)
     finally:
         await model.close()

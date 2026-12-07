@@ -14,10 +14,12 @@ import httpx
 from pydantic import ValidationError
 from pydantic_settings import SettingsError
 
-from app.application.ports import PreparedPage
+from app.application.ports import ModelClient, PreparedPage
 from app.bootstrap import build_container
 from app.core.observability import configure_logging
 from app.core.settings import Settings
+from app.domain.errors import ServiceError
+from app.domain.invoices.models import FinancialReview, InvoicePage
 from app.domain.reconcile import parse_model_response
 from app.infrastructure.database import SqlRepository
 from app.infrastructure.environment import normalize_environment
@@ -99,32 +101,65 @@ async def preflight(vision: bool) -> int:
             print(f"{name}: {'OK' if result else 'НЕДОСТУПЕН'}", flush=True)
         if not all(checks):
             return 1
-        if vision:
-            # PNG строится локально; shared получает картинку, а не только text prompt.
-            import pymupdf
-
-            pixmap = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 128, 128), False)
-            pixmap.clear_with(255)
-            page = PreparedPage(
-                text="Пустой белый лист, товаров нет",
-                blocks=[],
-                images=[pixmap.tobytes("png")],
-                warnings=[],
-            )
-            answer = ""
-            async for delta in root.model.stream(
-                page, "Верни пустую страницу без товарных строк", {"pdf_page": 1}
-            ):
-                answer += delta
-            parsed = parse_model_response(answer)
-            if parsed.rows:
-                print("Vision/schema smoke: модель выдумала строки на пустом листе", flush=True)
-                return 1
-            print("Vision + streaming + JSON schema: OK", flush=True)
+        if vision and not await vision_schema_smoke(root.model, root.invoice_processor.model):
+            return 1
         return 0
     finally:
         await root.broker.close()
         await root.model.close()
+
+
+async def vision_schema_smoke(model: ModelClient, invoice: ModelClient) -> bool:
+    """Проверяет vision, SSE и доменный разбор всех схем на синтетическом пустом листе."""
+    import pymupdf
+
+    pixmap = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 128, 128), False)
+    pixmap.clear_with(255)
+    page = PreparedPage("Пустой белый лист, товаров и сумм нет", [], [pixmap.tobytes("png")], [])
+    cases = (
+        ("PageExtraction", model, parse_model_response, {}),
+        ("InvoicePage", invoice, InvoicePage.model_validate_json, {"native_tables": []}),
+        (
+            "FinancialReview",
+            invoice,
+            FinancialReview.model_validate_json,
+            {"operation": "financial_review"},
+        ),
+    )
+    for name, client, parse, options in cases:
+        try:
+            raw = "".join(
+                [
+                    delta
+                    async for delta in client.stream(
+                        page,
+                        "Пустая страница без документов и товарных строк. Верни пустые списки.",
+                        {"pdf_page": 1, **options},
+                    )
+                ]
+            )
+            parsed = parse(raw)
+        except ServiceError as exc:
+            print(f"Vision/schema {name}: {exc.code}", file=sys.stderr, flush=True)
+            return False
+        except ValidationError:
+            print(f"Vision/schema {name}: invalid_model_json", file=sys.stderr, flush=True)
+            return False
+        rows = (
+            any(doc.rows for doc in parsed.documents)
+            if isinstance(parsed, InvoicePage)
+            else parsed.rows
+        )
+        if rows:
+            print(
+                f"Vision/schema {name}: неожиданные строки на пустом листе",
+                file=sys.stderr,
+                flush=True,
+            )
+            return False
+        print(f"Vision/schema {name}: OK", flush=True)
+    print("Vision + streaming + JSON schema: OK", flush=True)
+    return True
 
 
 async def broker_check(require_consumer: bool = False, root=None) -> int:
